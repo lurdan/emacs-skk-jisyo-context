@@ -1,0 +1,82 @@
+#+TITLE: skk-jisyo-context.el
+#+DATE: 2026-05-26
+
+* 概要
+
+=skk-jisyo-context.el= は [[https://github.com/skk-dev/ddskk][ddskk]] の拡張パッケージで、確定時の文脈語を記録し、
+次回変換時に候補リストを文脈に応じて並べ替える。
+
+個人辞書（move-to-front）が苦手な同音異義語の使い分けを、
+直前の文脈との類似度スコアで自動補正する。
+
+| 読み | 「政策」文脈 | 「映像・機材」文脈 | 「気圧・温度」文脈 |
+|------+-------------+------------------+------------------|
+| こうか | *効果* | *高価* | *降下* |
+
+| 読み | 「引越し・新居」文脈 | 「カメラ・レンズ」文脈 | 「スクリーン」文脈 |
+|------+-------------------+---------------------+-----------------|
+| うつr | *移る* | *写る* | *映る* |
+
+介入は保守的に設計されており、文脈スコアが 0 のとき（記録がない、または
+文脈が一致しない）は候補順を変えない。
+
+* インストール
+
+** 手動
+
+=skk-jisyo-context.el= を =load-path= の通ったディレクトリに置き、
+=init.el= に以下を追加する。
+
+#+begin_src emacs-lisp
+(require 'skk-jisyo-context)
+#+end_src
+
+** use-package
+
+#+begin_src emacs-lisp
+(use-package skk-jisyo-context
+  :after skk)
+#+end_src
+
+* セットアップ
+
+** 起動直後（cold-start）
+
+特別な設定なしにそのまま使い始められる。
+確定するたびに文脈が蓄積され、同じ話題の文章を繰り返すほど補正が効くようになる。
+Emacs 終了時にデータが =~/.skk/skk-jisyo-context-record.el= へ自動保存される。
+
+** 初期学習データの作成（オプション）
+
+=batch_learn.py= で既存の文書から初期学習データを生成すると、
+最初から補正が効く状態で使い始められる。
+
+#+begin_example
+python tools/batch_learn.py \
+  --jisyo ~/.skk/dic/SKK-JISYO.L \
+  --output ~/.skk/initial-alist.el \
+  --use-prev-sentence \
+  ~/Documents/**/*.org
+#+end_example
+
+生成したファイルは =skk-jisyo-context-merge-file= でロードする:
+
+#+begin_src emacs-lisp
+;; init.el: 初期学習データをマージしてから通常の record をロード
+(skk-jisyo-context-merge-file "~/.skk/initial-alist.el")
+#+end_src
+
+* 設定パラメーター
+
+| 変数 | デフォルト | 意味 |
+|------+-----------+------|
+| =skk-jisyo-context-context-size= | =5= | 文脈窓サイズ（直近何語を参照するか） |
+| =skk-jisyo-context-max-entries= | =30= | 見出し語ごとの記録上限件数 |
+| =skk-jisyo-context-data-file= | =~/.skk/skk-jisyo-context-record.el= | 永続化ファイルパス |
+| =skk-jisyo-context-use-prev-sentence= | =t= | 前の文の文脈語も参照する |
+| =skk-jisyo-context-enable= | =t= | 機能の ON/OFF |
+
+* 詳細仕様
+
+動作原理・データ構造・アルゴリズム・性能評価・設計判断の根拠は
+[[file:skk-jisyo-context.org][設計仕様書（skk-jisyo-context.org）]] を参照。

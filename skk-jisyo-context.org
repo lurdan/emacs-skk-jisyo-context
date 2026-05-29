@@ -1,0 +1,482 @@
+#+TITLE: skk-jisyo-context.el — 設計仕様書
+#+DATE: 2026-05-26
+
+* 概要
+
+=skk-jisyo-context.el= は ddskk の確定フックに乗り、確定時の文脈語を記録して
+次回変換時に候補リストを並べ替える拡張である。個人辞書（move-to-front）では
+解決しにくい同音異義語の使い分けを、文脈の類似度に基づいて自動補正する。
+
+介入は保守的に設計されており、文脈スコアが 0 のとき（記録がない、または
+文脈が一致しない）は候補順を変えない。スコアが立つ場合のみ、最高スコアの
+候補を先頭に移動する。
+
+* 目的
+
+** 解決する問題
+
+個人辞書の move-to-front 学習は「最後に確定した候補を先頭に移す」方式のため、
+同音異義語を文脈に応じて使い分けるユーザーには適合しない。
+
+例:
+- うつr → 移る / 写る / 映る（「荷物が」「写真を」「映像に」で使い分け）
+- おさまr → 収まる / 治まる / 納まる（「事態が」「病気が」「代金が」で使い分け）
+- こうか → 効果 / 高価 / 降下（「政策の」「映像が」「気圧が」で使い分け）
+
+=skk-jisyo-context.el= はこれを文脈語との overlap スコアで解消する。
+
+** 対象
+
+名詞（送り仮名なし）と動詞・形容詞（送り仮名あり）の両方を対象とする。
+
+送り仮名エントリは ddskk が確定フックに渡す midasi が =はしr= 形式
+（語幹読み + 送り仮名先頭ローマ字）になっているため、名詞と同一コードで扱える。
+
+** 非目的
+
+- Wikipedia コーパスなど外部統計の利用
+- 個人辞書そのものの代替
+- 候補距離の総量削減（文脈が空の場合は介入しない）
+
+* 動作原理
+
+** 処理パイプライン
+
+=skk-jisyo-context.el= は ddskk の 2 か所のフックに介入する。
+
+*変換時（候補リスト生成後）:*
+
+#+begin_example
+SKK 変換リクエスト（midasi）
+  │
+  ▼ skk-henkan-1 の :filter-return advice（初回のみ）
+  ├── 文脈語 current-words + prev-words を取得
+  ├── alist[midasi] の各エントリとの文脈 overlap スコアを計算
+  ├── 保守的介入判定:
+  │     score[best] > 0 かつ best ≠ candidates[0]
+  │     → best を先頭に移動（残りは元の相対順を維持）
+  │     → 条件を満たさなければ candidates をそのまま返す
+  └── リランク後の候補リストを ddskk に返す
+#+end_example
+
+*確定時（=skk-kakutei-initialize= の :before advice）:*
+
+#+begin_example
+確定（midasi, word）
+  │
+  ├── alist[midasi] に (current-words[-N:], word) を追記
+  ├── エントリ数が max-entries を超えたら末尾（最古）を削除
+  └── word が漢字を含む場合 → current-words の先頭に追加
+        文境界（。？！ または改行）→ prev-words ← current-words, current-words をリセット
+#+end_example
+
+** 2 文の処理トレース
+
+入力テキスト（=it-oss-01-container.org= の冒頭 2 文）:
+
+#+begin_example
+コンテナ技術が広く普及して久しい。
+今や開発環境の構築からプロダクション環境へのデプロイまで、コンテナなしには語れない時代になった。
+#+end_example
+
+*--- 文 1 処理開始 ---*
+
+initial state: =current-words = []=、=alist = {}=
+
+| # | midasi   | 正解  | 辞書候補（先頭 3）       | 文脈語      | スコア           | 介入? | dist |
+|---+----------+-------+--------------------------+-------------+------------------+-------+------|
+| 1 | ぎじゅつ | 技術  | [技術, 技巧, 術]         | []          | 全 0（alist 空）  | なし  |    0 |
+| 2 | ふきゅう | 普及  | [普及, 不休, 不朽]       | [技術]      | 全 0（alist 空）  | なし  |    0 |
+| 3 | ひさs    | 久    | [久, 悠, 遥]             | [技術, 普及]| 全 0（alist 空）  | なし  |    0 |
+
+確定後 alist への記録:
+
+#+begin_example
+alist["ぎじゅつ"] ← (context=[], correct="技術")
+alist["ふきゅう"] ← (context=["技術"], correct="普及")
+alist["ひさs"]   ← (context=["技術", "普及"], correct="久")
+#+end_example
+
+文境界で =prev-words ← [技術, 普及, 久]=（=use-prev-sentence= 有効時）
+
+*--- 文 2 処理開始 ---*
+
+文 2 では =current-words= をリセットして =[]= から再開。
+
+| # | midasi     | 正解 | 文脈語            | スコア計算                                         | 介入? | dist |
+|---+------------+------+-------------------+----------------------------------------------------+-------+------|
+| 1 | かいはつ   | 開発 | []                | 全 0                                               | なし  |    0 |
+| 2 | かんきょう | 環境 | [開発]            | 全 0（alist にエントリなし）                        | なし  |    0 |
+| 3 | こうちく   | 構築 | [開発, 環境]      | 全 0                                               | なし  |    0 |
+| 4 | かんきょう | 環境 | [開発, 環境, 構築]| alist["かんきょう"]: (["開発"], "環境") → overlap=1 | あり  |    0 |
+
+トークン 4 の =かんきょう= は文 2 内で 2 度目の登場。最初の確定時に
+=alist["かんきょう"] ← (["開発"], "環境")= が記録されているため、
+文脈語 =[開発]= との overlap=1 でスコアが立つ。
+先頭がすでに "環境" なので介入条件 =best ≠ candidates[0]= を満たさず、
+介入なし（dist=0 のまま）。
+
+** 同音異義語に対する介入例
+
+=こうか= を含む文が出現した場合:
+
+#+begin_example
+# 学習済みエントリ:
+alist["こうか"] = [
+  (["政策", "経済"], "効果"),   ← 「政策の効果」文脈で確定
+  (["映像", "演出"], "高価"),   ← 「映像が高価」文脈で確定
+]
+
+# 現在の文脈（直前 5 語）:
+current-words = ["映像", "演出", "カメラ"]
+
+# 辞書の候補順（SKK 辞書デフォルト）:
+candidates = ["効果", "高価", "降下", "香花"]
+
+# スコア計算:
+score["効果"] = overlap(["政策","経済"], {"映像","演出","カメラ"}) = 0
+score["高価"] = overlap(["映像","演出"], {"映像","演出","カメラ"}) = 2  ← 最高
+score["降下"] = 0
+score["香花"] = 0
+
+# 介入条件: score["高価"] = 2 > 0 かつ "高価" ≠ candidates[0]("効果") → 介入
+# → リランク後: ["高価", "効果", "降下", "香花"]
+# dist_baseline = 1 (辞書では "効果" が先頭)
+# dist           = 0 (リランク後は "高価" が先頭) ← 改善
+#+end_example
+
+* データ構造
+
+** Python 側（tool_lib.py）
+
+#+begin_example
+_alist: dict[str, list[tuple[list[str], str]]]
+# midasi → [(ctx_words, confirmed_word), ...] の Python dict
+
+例:
+{
+  "こうか": [
+    (["映像", "演出", "カメラ"], "高価"),  ← 最新エントリが先頭
+    (["政策", "経済"],           "効果"),
+  ],
+  "かんきょう": [
+    (["開発"],  "環境"),
+    (["自然"],  "環境"),
+  ],
+  ...
+}
+#+end_example
+
+dict ルックアップは O(1)。スコアリングは O(n_entries × n_ctx) = O(30 × 5) = 定数。
+
+** Emacs Lisp 側（skk-jisyo-context.el）
+
+#+begin_src emacs-lisp
+;; {midasi → ((ctx-words . word) ...)} — 新しい順、上限 max-entries 件
+(defvar skk-jisyo-context--alist nil)
+#+end_src
+
+=alist-get midasi ... #'equal= による線形スキャン（O(n_midasi)）。
+実測では 1,603 midasi 規模で実用上問題のない速度。
+
+永続化ファイルの形式は =prin1= 出力と等価な S 式:
+
+#+begin_example
+(setq skk-jisyo-context--alist
+  '(("こうか" (("映像" "演出" "カメラ") . "高価")
+              (("政策" "経済") . "効果"))
+    ...))
+#+end_example
+
+** 非文字列候補の扱い
+
+=skk-henkan-list= には数値変換 cons など文字列以外のエントリが含まれる場合がある。
+=skk-jisyo-context--apply-rerank= は =cl-remove-if-not #'stringp= で文字列のみを
+取り出してリランクし、非文字列をリスト末尾に再結合して返す。
+リランクが不要な場合は元の =candidates= をそのまま返す（非文字列も保持）。
+
+* スコアリングとリランク
+
+** スコア計算
+
+#+begin_src emacs-lisp
+(defun skk-jisyo-context--score (candidates ctx entries)
+  "CANDIDATES の各語に context-overlap スコアを付与して返す。
+スコア = Σ |entry.ctx ∩ ctx| （全エントリを累積）。"
+  (let ((ctx-set (cl-coerce ctx 'list))
+        (scores (make-hash-table :test 'equal)))
+    (dolist (c candidates)
+      (puthash c 0 scores))
+    (dolist (entry entries)
+      (let* ((ectx  (car entry))
+             (eword (cdr entry))
+             (overlap (cl-count-if (lambda (w) (member w ctx-set)) ectx)))
+        (when (and (> overlap 0) (gethash eword scores))
+          (puthash eword (+ (gethash eword scores) overlap) scores))))
+    scores))
+#+end_src
+
+** 保守的リランク
+
+#+begin_src emacs-lisp
+(defun skk-jisyo-context--rerank (candidates ctx entries)
+  "文脈スコアが personal_dict[0] を上回る候補がある場合のみリランクする。
+スコアが 0 またはトップ不変なら CANDIDATES をそのまま返す。"
+  (when entries
+    (let* ((scores  (skk-jisyo-context--score candidates ctx entries))
+           (top-now (car candidates))
+           (best    (car (cl-sort (copy-sequence candidates)
+                                  #'>
+                                  :key (lambda (c) (gethash c scores 0))))))
+      (if (and (> (gethash best scores 0) 0)
+               (not (equal best top-now)))
+          (cons best (cl-remove best candidates :count 1 :test #'equal))
+        candidates))))
+#+end_src
+
+jisyo prior（辞書順位による事前確率）は持たない。スコア 0 同点の場合は
+stable sort により個人辞書順（move-to-front の結果）が保たれる。
+
+* 文脈収集
+
+** 変数
+
+これらはグローバル変数（バッファローカルでない）であり、
+複数バッファで SKK を使う場合に文脈が共有される。設計意図については
+[[設計判断の根拠][設計判断の根拠 § 文脈変数のスコープ]] を参照。
+
+#+begin_src emacs-lisp
+(defvar skk-jisyo-context--current-words nil
+  "現在の文中で確定した漢字語のリスト（新しい順）。文境界でリセット。")
+(defvar skk-jisyo-context--prev-words nil
+  "直前の文で確定した漢字語のリスト（新しい順）。文境界で更新。")
+
+(defun skk-jisyo-context--context-words ()
+  "直近 context-size 語を返す（current-words + prev-words の新しい順）。"
+  (let* ((all (append skk-jisyo-context--current-words
+                      skk-jisyo-context--prev-words))
+         (n   (min (length all) skk-jisyo-context-context-size)))
+    (cl-subseq all 0 n)))
+#+end_src
+
+** 文境界の扱い
+
+文境界（=。！？= または改行）で =current-words= を =prev-words= に移し、
+=current-words= をリセットする。=use-prev-sentence= が有効な場合、
+前文の文脈語も =skk-jisyo-context-context-size= の範囲内で参照する。
+
+** 送り仮名エントリの文脈語
+
+ddskk は送り仮名エントリの確定時に =skk-kakutei-initialize= へ渡す
+=kakutei-word= として辞書見出し語（漢字語幹）のみを渡す。
+送り仮名（=る= 等）は =skk-henkan-okurigana= に別管理され、確定後に
+バッファへ挿入される。よって =はしr= → 画面表示 =走る= の確定時、
+=kakutei-word= = =走= となる。
+
+=skk-jisyo-context= はこの =kakutei-word= をそのまま =current-words= に追加する。
+midasi の形式（=はしr= か =こうか= か）によらず、漢字を含む確定語を文脈として蓄積する。
+Python 側（=batch_learn.py=）も =surface[:kanji_end]= で同じ語幹のみを取り出しており、
+Elisp・Python 間でデータ形式は一致している。
+
+* 確定記録
+
+#+begin_src emacs-lisp
+(defun skk-jisyo-context--record (midasi ctx word)
+  "MIDASI の確定を WORD と CTX（文脈語リスト）とともに alist に記録する。"
+  (let ((entries (alist-get midasi skk-jisyo-context--alist nil nil #'equal)))
+    (push (cons ctx word) entries)
+    (when (> (length entries) skk-jisyo-context-max-entries)
+      (setq entries (cl-subseq entries 0 skk-jisyo-context-max-entries)))
+    (setf (alist-get midasi skk-jisyo-context--alist nil nil #'equal) entries)))
+#+end_src
+
+エントリ上限（=max-entries=）を超えると末尾（最古）を削除する FIFO 方式。
+distance=0 確定（一発変換）も記録対象とする。これは「この文脈でこの語が正解」
+という正のシグナルであり、同一文脈での次回変換を安定させる。
+
+* 永続化
+
+** ファイル形式
+
+=skk-jisyo-context-save= が書き出し、=skk-jisyo-context-load= が読み込む形式:
+
+#+begin_example
+;; skk-jisyo-context data file — do not edit manually  -*- lexical-binding: t -*-
+(setq skk-jisyo-context--alist
+  '(("こうか" (("映像" "演出" "カメラ") . "高価")
+              (("政策" "経済") . "効果"))
+    ("かんきょう" (("開発") . "環境"))))
+#+end_example
+
+=load= を =:noerror :nomessage= で呼ぶため、ファイルが存在しない場合は
+alist が nil のまま起動する（cold-start）。
+
+** 複数ファイルのマージ
+
+=skk-jisyo-context-merge-file= で別の alist ファイルを現在の alist にマージできる。
+典型的な用途は、あらかじめ用意した初期学習ファイル（=initial-alist.el= など）と
+日常使いで蓄積された =skk-jisyo-context-record.el= を合わせてロードするケース。
+
+#+begin_src emacs-lisp
+;; 例: 初期学習ファイルをマージしてから通常の record をロード
+(skk-jisyo-context-merge-file "~/.skk/initial-alist.el")
+(skk-jisyo-context-load)
+#+end_src
+
+マージ規則:
+- 同じ midasi のエントリは既存（in-memory）が先、ファイル側が後の順に結合
+- 結合後のエントリ数が =max-entries= を超えたら末尾（最古）を切り捨て
+- ファイルが存在しない場合は何もしない（no-op）
+- 既存 alist は破壊しない（非破壊的）
+
+** batch_learn.py による初期学習データの生成
+
+=batch_learn.py= で既存の文書から初期学習データを生成すると、
+最初から補正が効く状態で使い始められる。
+
+#+begin_example
+python tools/batch_learn.py \
+  --jisyo ~/.skk/dic/SKK-JISYO.L \
+  --output ~/.skk/initial-alist.el \
+  --use-prev-sentence \
+  ~/Documents/**/*.org
+#+end_example
+
+生成したファイルは =skk-jisyo-context-merge-file= でロードする:
+
+#+begin_src emacs-lisp
+(skk-jisyo-context-merge-file "~/.skk/initial-alist.el")
+(skk-jisyo-context-load)
+#+end_src
+
+
+* ファイル構成
+
+| ファイル | 内容 |
+|---------+------|
+| =skk-jisyo-context.el= | 本体（~270 行） |
+| =test/skk-jisyo-context-test.el= | ERT テスト 40 件 |
+| =tools/tool_lib.py= | コアライブラリ（辞書・トークン・Simulator・export） |
+| =tools/batch_learn.py= | バッチ学習 CLI（初期セットアップ用） |
+| =test/test_batch_learn.py= | batch_learn.py の pytest テスト |
+
+** skk-jisyo-context.el の ddskk 統合ポイント
+
+| 統合点 | フック/advice | 情報 |
+|--------+--------------+------|
+| 候補リランク（初回） | =skk-henkan-1= への =:filter-return= advice | =skk-henkan-key=, =skk-henkan-list=, =(zerop skk-henkan-count)= で初回判定 |
+| 確定記録 | =skk-kakutei-initialize= への =:before= advice | =kakutei-word=（確定語）、=skk-henkan-key=（midasi） |
+| 文脈語収集 | 確定記録フック内 | 確定語が漢字を含む場合のみ =current-words= に push |
+| 文境界リセット | =post-command-hook= | 。？！ または改行を検出して prev/current を swap |
+| データ永続化 | =skk-mode-hook=（読み込み）、=kill-emacs-hook=（保存） | — |
+
+=skk-kakutei-initialize= への =:before= advice は =skk-study.el=（line 448）と同一パターン。
+=skk-henkan-count= は最初の SPC 押下時に 0 であり、以降 1, 2, … と増加する。
+
+* 性能評価
+
+** 一発変換率
+
+9 本サンプル（IT/Emacs/旅行/小説、総 20,072 変換）での測定:
+
+| 条件 | 総距離 | 改善率 | 一発確定率 |
+|------+--------+--------+-----------|
+| ベースライン（辞書順） | 1246 | — | 96.1% |
+| conservative cold | 571 | +54.2% | — |
+| conservative warm | 166 | +86.7% | 99.5% |
+
+cold-start = alist 空から順次学習。
+warm-start = 1 パス目終了後の alist + 個人辞書を注入して同じ 9 本を再実行。
+
+** モード別比較（同一条件での 3 方向）
+
+| 条件 | MTF のみ | conservative cold | conservative warm |
+|------+---------+------------------+------------------|
+| 総距離 | 577 | 571 | 166 |
+| 改善率 | +53.7% | +54.2% | +86.7% |
+
+コールドスタートでの conservative の上乗せは MTF 単独に対して +0.5pp（誤差レベル）。
+効果は alist が育った後に現れる。warm で +33pp の大幅改善。
+
+** alist スケール
+
+| コーパス | tokens | unique midasi | exported entries | 除外（空文脈） | ファイルサイズ | entries/midasi（中央値）|
+|---------+--------+--------------+-----------------+--------------+--------------+----------------------|
+| it-oss-99 単体 | 17,479 | 901 | 4,746 | — | 167 KB | 2.0 |
+| 9 本合計 | 20,105 | 1,603 | 6,360 | 4,179 | 235 KB | 2.0 |
+
+midasi 分布（9 本合計）:
+
+| entries 数 | midasi 数 | 備考 |
+|------------+-----------+------|
+| 1 | 759 | 47%—文書内で 1 度しか現れない語 |
+| 2〜5 | 511 | 32% |
+| 6〜10 | 132 | 8% |
+| 11〜29 | 200 | 12% |
+| 30（上限） | 1 | <1% |
+
+9 本の多様なコーパスで 235 KB に収束。語彙はドメイン内で収束するため
+成長はサブリニア。数年の実用でも数 MB を超えにくい。
+
+* 設計判断の根拠
+
+** 保守的介入（score > 0 かつ top 変化時のみ）
+
+常時リランクすると文脈が無信号のとき（alist が空、または一致エントリなし）に
+候補順を乱す危険がある。保守的条件により誤介入ゼロを保証しつつ、
+文脈シグナルがある場合のみ介入する。
+
+同一ドメインの文書を繰り返す典型ユーザーでは文脈シグナルが蓄積するため、
+使用量に比例して介入が有効になる。
+
+** jisyo prior なし
+
+辞書の候補順による事前確率を持つと、文脈が空のときも辞書順に引き寄せられ
+個人辞書（move-to-front）の学習結果を上書きしうる。
+スコア 0 同点では stable sort により個人辞書順を維持することで、
+文脈なし時の振る舞いを個人辞書に完全に委譲する。
+
+** context-size = 5
+
+窓サイズ 3/5/7/10 で 9 本サンプルの結果が完全一致。ホモニム補正に必要な
+弁別的文脈は通常 2〜3 語であり、5 はノイズ削減と十分な窓の折衷として妥当。
+
+** learn-threshold = 0（全確定を学習）
+
+distance=0 確定は「この文脈でこの語が正解」という正のシグナルを持つ。
+学習対象から除外すると alist の密度が大幅に減少し（143 件 vs 1,841 件）、
+一発変換率が僅かに低下する。距離によらず全確定を記録する。
+
+** use-prev-sentence = t
+
+前文の文脈語を含める設定での実測: 総距離 580（含む） vs 585（含まない）。
+5 距離改善、悪化件数 4 件削減。文章内では連続する文が同一話題である場合が多く、
+前文文脈が有効なシグナルになる。
+
+** FIFO eviction（上限超過時）
+
+実測で上限 30 到達は全体の <1%。単純な FIFO（最古エントリを削除）で十分。
+LFU など複雑な eviction policy はオーバーエンジニアリング。
+
+** マージ時のエントリ優先順（既存 > ファイル）
+
+=skk-jisyo-context-merge-file= では in-memory エントリを先頭に置く。
+in-memory の方が「直近の確定履歴」として鮮度が高いため、
+max-entries による切り捨て時に最新のエントリが残る。
+
+** 文脈変数のスコープ（グローバル）
+
+=skk-jisyo-context--current-words= と =skk-jisyo-context--prev-words=
+はバッファローカルでなく、Emacs セッション全体で共有される。
+
+意図: SKK はユーザーの「現在の思考の流れ」を反映する入力システムであり、
+複数バッファにまたがっても同一ユーザーの文脈は連続している場合が多い。
+バッファローカルにするとバッファ切り替えのたびに文脈がリセットされ、
+温まった文脈が失われる。
+
+弊害と緩和: コードバッファと文章バッファを同時に開いている場合、
+無関係な語が文脈に混入する可能性がある。ただし保守的介入条件
+（score > 0 かつ top 変化時のみ）により、混入した語がシグナルを
+持たない限り介入は起きない。誤介入リスクは限定的と判断した。
+
+ユーザー向けの設定パラメーター・使用例・インストール手順は [[file:README.org][README]] を参照。
